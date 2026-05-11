@@ -20,6 +20,13 @@
 const PAYROLL_QUEUE_URL =
   'https://raw.githubusercontent.com/TheJollyLaMa/BigNuten_Vanilla/main/payroll-queue.json';
 
+/** GitHub issues API for open BigNuten bounty labels. */
+const GITHUB_ISSUES_API_URL =
+  'https://api.github.com/repos/TheJollyLaMa/BigNuten_Vanilla/issues';
+
+/** Matches both "bounty: 2 BNUT" and "test-bounty: 0.5 BNUT". */
+const BOUNTY_LABEL_RE = /^(test-)?bounty:\s*(\d+(?:\.\d+)?)\s*bnut$/i;
+
 /** Fallback treasury contract address (Optimism Mainnet deployment). */
 const DEFAULT_TREASURY_ADDRESS = '0x143cC41AC075FFA40be1993827DA6ffB4638A363';
 
@@ -84,6 +91,107 @@ export async function loadPayrollQueue() {
   };
 }
 
+// ─── Exported: loadOpenBountyRequirements ────────────────────────────────────
+
+/**
+ * Fetch open GitHub issues and total every bounty/test-bounty BNUT label.
+ *
+ * @returns {Promise<{requiredBnut: number, issueCount: number, labelCount: number, bountyBnut: number, testBountyBnut: number, issues: Array}>}
+ */
+export async function loadOpenBountyRequirements() {
+  const issues = [];
+  for (let page = 1; page <= 10; page++) {
+    const url = `${GITHUB_ISSUES_API_URL}?state=open&per_page=100&page=${page}&t=${Date.now()}`;
+    const res = await fetch(url, {
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+    if (!res.ok) {
+      throw new Error(`Could not fetch open bounty issues from GitHub (${res.status}).`);
+    }
+
+    const pageIssues = await res.json();
+    if (!Array.isArray(pageIssues) || pageIssues.length === 0) break;
+    issues.push(...pageIssues);
+    if (pageIssues.length < 100) break;
+  }
+
+  const bountyIssues = [];
+  let requiredBnut = 0;
+  let bountyBnut = 0;
+  let testBountyBnut = 0;
+  let labelCount = 0;
+
+  for (const issue of issues) {
+    if (issue.pull_request) continue;
+
+    const matches = [];
+    for (const label of issue.labels || []) {
+      const name = typeof label === 'string' ? label : label.name;
+      const match = BOUNTY_LABEL_RE.exec(name || '');
+      if (!match) continue;
+
+      const amount = Number(match[2]);
+      if (!Number.isFinite(amount) || amount <= 0) continue;
+
+      const type = match[1] ? 'test-bounty' : 'bounty';
+      matches.push({ name, amount, type });
+      requiredBnut += amount;
+      labelCount++;
+      if (type === 'test-bounty') testBountyBnut += amount;
+      else bountyBnut += amount;
+    }
+
+    if (matches.length > 0) {
+      bountyIssues.push({
+        number: issue.number,
+        title: issue.title,
+        htmlUrl: issue.html_url,
+        labels: matches,
+        totalBnut: matches.reduce((sum, label) => sum + label.amount, 0),
+      });
+    }
+  }
+
+  return {
+    requiredBnut,
+    issueCount: bountyIssues.length,
+    labelCount,
+    bountyBnut,
+    testBountyBnut,
+    issues: bountyIssues,
+  };
+}
+
+// ─── Exported: getTreasuryBountyCoverage ─────────────────────────────────────
+
+/**
+ * Compare treasury BNUT holdings to all open bounty and test-bounty labels.
+ *
+ * @returns {Promise<{treasuryBnut: number|null, requiredBnut: number, surplusBnut: number|null, canFulfill: boolean, balanceError: string, issueCount: number, labelCount: number, bountyBnut: number, testBountyBnut: number, issues: Array}>}
+ */
+export async function getTreasuryBountyCoverage() {
+  const requirements = await loadOpenBountyRequirements();
+  let treasuryBnut = null;
+  let balanceError = '';
+  try {
+    treasuryBnut = await getTreasuryBalance();
+  } catch (err) {
+    balanceError = err.message || String(err);
+  }
+
+  const requiredBnut = requirements.requiredBnut;
+  const hasTreasuryBalance = Number.isFinite(treasuryBnut);
+  const surplusBnut = hasTreasuryBalance ? treasuryBnut - requiredBnut : null;
+
+  return {
+    ...requirements,
+    treasuryBnut,
+    surplusBnut,
+    balanceError,
+    canFulfill: hasTreasuryBalance && surplusBnut >= 0,
+  };
+}
+
 // ─── Exported: getTreasuryBalance ─────────────────────────────────────────────
 
 /**
@@ -96,6 +204,10 @@ export async function getTreasuryBalance() {
     window.TREASURY_CONTRACT_ADDRESS ||
     window.CONTRACTS?.treasury ||
     '0x0000000000000000000000000000000000000000';
+  const tokenAddress =
+    window.BNUT_CONTRACT_ADDRESS ||
+    window.CONTRACTS?.bnut ||
+    '0x733c4d2Aae900E608147dd89Fa93606f89722823';
 
   if (
     !treasuryAddress ||
@@ -104,13 +216,31 @@ export async function getTreasuryBalance() {
     return 0;
   }
 
-  const abi = await loadTreasuryAbi();
   const provider = new ethers.JsonRpcProvider(
     window.CONTRACTS?.rpcUrl || 'https://mainnet.optimism.io'
   );
-  const treasury = new ethers.Contract(treasuryAddress, abi, provider);
-  const balanceWei = await treasury.getBalance();
-  return Number(ethers.formatEther(balanceWei));
+
+  try {
+    const abi = await loadTreasuryAbi();
+    const treasury = new ethers.Contract(treasuryAddress, abi, provider);
+    const balanceWei = await treasury.getBalance();
+    return Number(ethers.formatEther(balanceWei));
+  } catch (err) {
+    if (
+      !tokenAddress ||
+      tokenAddress === '0x0000000000000000000000000000000000000000'
+    ) {
+      throw err;
+    }
+
+    const token = new ethers.Contract(
+      tokenAddress,
+      ['function balanceOf(address account) view returns (uint256)'],
+      provider
+    );
+    const balanceWei = await token.balanceOf(treasuryAddress);
+    return Number(ethers.formatEther(balanceWei));
+  }
 }
 
 // ─── Exported: isTreasuryOwner ────────────────────────────────────────────────

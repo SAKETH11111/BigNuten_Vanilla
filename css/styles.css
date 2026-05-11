@@ -4344,6 +4344,46 @@ svg text {
   margin-bottom: 0.75rem;
 }
 
+.bounty-coverage-card {
+  margin-bottom: 1rem;
+  background: rgba(0, 229, 255, 0.04);
+  border: 1px solid rgba(0, 229, 255, 0.18);
+  border-radius: 6px;
+  padding: 0.65rem 0.75rem;
+}
+
+.bounty-coverage-details {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+
+.bounty-coverage-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: 0.84rem;
+  color: #d6edf3;
+}
+
+.bounty-coverage-row strong {
+  white-space: nowrap;
+}
+
+.bounty-coverage-row--surplus strong {
+  color: #00ff88;
+}
+
+.bounty-coverage-row--deficit strong {
+  color: #ff4444;
+}
+
+.bounty-coverage-meta {
+  color: #8faab3;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
 .payroll-treasury-status {
   font-size: 0.85rem;
   font-weight: 600;

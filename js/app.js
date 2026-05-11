@@ -1,6 +1,6 @@
 import { initDnftPayPalPurchase, initDnftStripePurchase, listDecentEscrowPlans, createDecentEscrowPlan, deactivateDecentEscrowPlan, getDecentEscrowSubscribers } from './subscription.js';
 import { displayProposals, createProposal, isProposer, isAdmin, getBnutBalance, addProposer, removeProposer, mintBnutToAddress } from './governance.js';
-import { loadPayrollQueue, getTreasuryBalance, isTreasuryOwner, settlePayroll, isIssuePaid, getContributorPaidEvents } from './treasury.js';
+import { loadPayrollQueue, getTreasuryBalance, getTreasuryBountyCoverage, isTreasuryOwner, settlePayroll, isIssuePaid, getContributorPaidEvents } from './treasury.js';
 import { settleDataSharingRewards } from './dataSharing.js';
 import { getUserTimezone, setUserTimezone, formatInUserTz, getTodayInUserTz, getDateInUserTz, getDayCycleStart, setDayCycleStart, DAY_CYCLE_DEFAULT, getCurrentTimeInUserTz, getGroupedTimezones } from './timezone.js';
 import { initDataControl, getStorageMode, setStorageMode, exportDataAsJSON, importDataFromJSONFile, STORAGE_MODE_LABELS } from './dataControl.js';
@@ -9,6 +9,76 @@ import { initFeelingsWheel, openFeelingsModal } from './feelingsWheel.js';
 import { initChakraAura, refreshChakraAura, isChakraAuraEnabled, setChakraAuraEnabled } from './chakra.js';
 import { initCompetitions, loadCompetitionsList } from './competitions.js';
 import { initYogaFlow } from './yoga.js';
+
+function formatBnutAmount(value, maximumFractionDigits = 4) {
+  const n = Number(value || 0);
+  return n.toLocaleString(undefined, { maximumFractionDigits });
+}
+
+function renderBountyCoverageIndicator({ balanceEl, statusEl, detailsEl, actionsEl, coverage }) {
+  const hasTreasuryBalance =
+    coverage.treasuryBnut !== null &&
+    coverage.treasuryBnut !== undefined &&
+    Number.isFinite(Number(coverage.treasuryBnut));
+  const treasury = hasTreasuryBalance ? formatBnutAmount(coverage.treasuryBnut) : 'unavailable';
+  const required = formatBnutAmount(coverage.requiredBnut);
+  const surplus = hasTreasuryBalance ? formatBnutAmount(Math.abs(coverage.surplusBnut)) : 'unavailable';
+  const surplusLabel = coverage.canFulfill ? 'Surplus' : 'Deficit';
+
+  if (balanceEl) {
+    balanceEl.textContent = `Treasury BNUT: ${treasury}`;
+  }
+
+  if (statusEl) {
+    if (!hasTreasuryBalance) {
+      statusEl.textContent = `Treasury balance unavailable. Required bounty total is ${required} BNUT.`;
+      statusEl.style.color = '#ffcc00';
+    } else {
+      statusEl.textContent = coverage.canFulfill
+        ? 'Treasury can fulfill all open bounties.'
+        : `Treasury cannot fulfill all open bounties. ${surplus} BNUT short.`;
+      statusEl.style.color = coverage.canFulfill ? '#00ff88' : '#ff4444';
+    }
+  }
+
+  if (detailsEl) {
+    detailsEl.innerHTML = `
+      <div class="bounty-coverage-row">
+        <span>Required to fulfill all bounties</span>
+        <strong>${required} BNUT</strong>
+      </div>
+      <div class="bounty-coverage-row ${coverage.canFulfill ? 'bounty-coverage-row--surplus' : 'bounty-coverage-row--deficit'}">
+        <span>${hasTreasuryBalance ? surplusLabel : 'Deficit/Surplus'}</span>
+        <strong>${hasTreasuryBalance ? `${coverage.canFulfill ? '+' : '-'}${surplus} BNUT` : 'unavailable'}</strong>
+      </div>
+      <div class="bounty-coverage-meta">
+        ${coverage.labelCount} bounty label${coverage.labelCount === 1 ? '' : 's'} across ${coverage.issueCount} open issue${coverage.issueCount === 1 ? '' : 's'}.
+        ${formatBnutAmount(coverage.bountyBnut)} bounty BNUT · ${formatBnutAmount(coverage.testBountyBnut)} test-bounty BNUT
+        ${coverage.balanceError ? '<br>Treasury balance read failed; retry refresh to recalculate surplus.' : ''}
+      </div>
+    `;
+  }
+
+  if (actionsEl) {
+    actionsEl.style.display = coverage.canFulfill && hasTreasuryBalance ? 'none' : 'flex';
+  }
+}
+
+function renderBountyCoverageError({ balanceEl, statusEl, detailsEl, actionsEl, error }) {
+  if (balanceEl) balanceEl.textContent = 'Treasury BNUT: unavailable';
+  if (statusEl) {
+    statusEl.textContent = `Could not load bounty coverage: ${error.message}`;
+    statusEl.style.color = '#ffcc00';
+  }
+  if (detailsEl) {
+    detailsEl.innerHTML = `
+      <div class="bounty-coverage-meta">
+        Open bounty coverage will update when the treasury balance and GitHub issue reads are reachable.
+      </div>
+    `;
+  }
+  if (actionsEl) actionsEl.style.display = 'flex';
+}
 
 // --- Raw Food Modal Logic ---
 document.addEventListener('DOMContentLoaded', () => {
@@ -6642,6 +6712,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const healthEl    = document.getElementById('payroll-treasury-health');
       const balanceEl   = document.getElementById('payroll-treasury-balance');
       const statusEl    = document.getElementById('payroll-treasury-status');
+      const detailsEl   = document.getElementById('payroll-bounty-coverage-details');
       const actionsEl   = document.getElementById('payroll-treasury-actions');
       const pendingListEl = document.getElementById('payroll-pending-list');
       const settledListEl = document.getElementById('payroll-settled-list');
@@ -6700,46 +6771,34 @@ document.addEventListener('DOMContentLoaded', () => {
           renderSettledList(events);
         }
 
-        // Treasury balance with color-coded health indicator
-        const bal = await getTreasuryBalance();
-        if (balanceEl) {
-          balanceEl.textContent = `🏦 Treasury: ${bal.toLocaleString(undefined, { maximumFractionDigits: 2 })} BNUT`;
-        }
-        if (healthEl) healthEl.style.display = 'block';
+        // Treasury coverage indicator: compare treasury BNUT against every open
+        // bounty/test-bounty label, independent of the payout queue.
+        try {
+          const coverage = await getTreasuryBountyCoverage();
+          renderBountyCoverageIndicator({ balanceEl, statusEl, detailsEl, actionsEl, coverage });
+          if (healthEl) healthEl.style.display = 'block';
 
-        // Apply health thresholds
-        const owed = _totalBNUTOwed;
-        const settleBtn = document.getElementById('payroll-settle-btn');
-        if (statusEl) {
-          if (owed <= 0) {
-            statusEl.textContent = `✅ Treasury healthy — ${bal.toLocaleString(undefined, { maximumFractionDigits: 2 })} BNUT available`;
-            statusEl.style.color = '#00ff88';
-            if (actionsEl) actionsEl.style.display = 'none';
-            if (settleBtn) settleBtn.disabled = false;
-          } else if (bal >= owed * 2) {
-            statusEl.textContent = `✅ Treasury healthy — ${bal.toLocaleString(undefined, { maximumFractionDigits: 2 })} BNUT available`;
-            statusEl.style.color = '#00ff88';
-            if (actionsEl) actionsEl.style.display = 'none';
-            if (settleBtn) settleBtn.disabled = false;
-          } else if (bal >= owed * 1.25) {
-            statusEl.textContent = `⚠️ Treasury is running low — consider minting or transferring $BNUT`;
-            statusEl.style.color = '#ffcc00';
-            if (actionsEl) actionsEl.style.display = 'flex';
-            if (settleBtn) settleBtn.disabled = false;
-          } else if (bal >= owed) {
-            statusEl.textContent = `🔴 Treasury critically low — mint or transfer before next payroll`;
-            statusEl.style.color = '#ff8c00';
-            if (actionsEl) actionsEl.style.display = 'flex';
-            if (settleBtn) settleBtn.disabled = false;
-          } else {
-            statusEl.textContent = `🚨 Insufficient funds! Treasury cannot cover pending payroll. Mint or transfer $BNUT now.`;
-            statusEl.style.color = '#ff4444';
-            if (actionsEl) actionsEl.style.display = 'flex';
-            if (settleBtn) {
+          // Keep the existing settlement guard tied to actionable queued payouts.
+          const bal = coverage.treasuryBnut;
+          const owed = _totalBNUTOwed;
+          const settleBtn = document.getElementById('payroll-settle-btn');
+          if (settleBtn) {
+            settleBtn.title = '';
+            if (owed <= 0) {
+              settleBtn.disabled = false;
+            } else if (bal === null || bal === undefined || !Number.isFinite(Number(bal))) {
               settleBtn.disabled = true;
-              settleBtn.title = `Treasury has ${bal.toLocaleString(undefined, { maximumFractionDigits: 2 })} BNUT but ${owed.toLocaleString(undefined, { maximumFractionDigits: 2 })} BNUT is owed. Top up treasury first.`;
+              settleBtn.title = 'Could not verify treasury BNUT balance. Refresh before settling payouts.';
+            } else if (bal >= owed) {
+              settleBtn.disabled = false;
+            } else {
+              settleBtn.disabled = true;
+              settleBtn.title = `Treasury has ${formatBnutAmount(bal, 2)} BNUT but ${formatBnutAmount(owed, 2)} BNUT is queued for payout. Top up treasury first.`;
             }
           }
+        } catch (coverageErr) {
+          renderBountyCoverageError({ balanceEl, statusEl, detailsEl, actionsEl, error: coverageErr });
+          if (healthEl) healthEl.style.display = 'block';
         }
 
         // Admin-only: load and display bot toggle
@@ -7310,6 +7369,25 @@ document.addEventListener('DOMContentLoaded', () => {
           } catch (_) { /* treasury not deployed */ }
         }
         if (el('treasury-wallet-bal')) el('treasury-wallet-bal').textContent = treasuryBal;
+
+        const coverageEl = el('treasury-bounty-coverage');
+        try {
+          const coverage = await getTreasuryBountyCoverage();
+          renderBountyCoverageIndicator({
+            balanceEl: el('treasury-bounty-coverage-balance'),
+            statusEl: el('treasury-bounty-coverage-status'),
+            detailsEl: el('treasury-bounty-coverage-details'),
+            coverage,
+          });
+        } catch (coverageErr) {
+          renderBountyCoverageError({
+            balanceEl: el('treasury-bounty-coverage-balance'),
+            statusEl: el('treasury-bounty-coverage-status'),
+            detailsEl: el('treasury-bounty-coverage-details'),
+            error: coverageErr,
+          });
+        }
+        if (coverageEl) coverageEl.style.display = 'block';
 
       } catch (err) {
         console.warn('[treasury] loadTreasuryMetrics error:', err.message);
